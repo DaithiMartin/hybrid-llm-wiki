@@ -1,10 +1,10 @@
 import json
 import os
-import re
 import time
 import fitz  # This is the import name for PyMuPDF
 from google import genai
 from dotenv import load_dotenv
+from schema import KnowledgeGraphExtraction
 
 
 # ==========================================
@@ -84,45 +84,37 @@ def call_gemini_api(
     text_batch: str, known_entities: list[str], model: str, max_retries: int = 10
 ) -> str:
     """
-    Formats the master prompt with the current `text_batch` and `known_entities`.
-    Sends the request to the Gemini API using the google-genai SDK.
-    Includes an automatic retry loop for 503 and 429 server/quota errors.
+    Sends the request to the Gemini API using Structured Outputs.
     """
     print("Calling Gemini API for extraction...")
 
-    # The SDK automatically picks up the GEMINI_API_KEY from your .env file
     try:
         client = genai.Client()
     except Exception as e:
-        print(f"Failed to initialize Gemini Client. Is your .env set up? Error: {e}")
+        print(f"Failed to initialize Gemini Client. Error: {e}")
         return ""
 
-    # Format our list of known entities into a clean string for the prompt
     entities_str = json.dumps(known_entities, indent=2)
 
-    prompt = f"""You are an expert forestry data architect and regulatory analyst working with tribal and federal forest management plans.
+    prompt = f"""You are an expert forestry data architect and regulatory analyst working with the CSKT Forest Management Plan.
 
-Your task is to read a chunk of a Forest Plan and extract a structured knowledge base of entities, rules, and relationships.
+Your task is to read a chunk of the Forest Plan and extract a structured knowledge base.
 
 ### Instructions:
 1. Read the text provided in the <source_text> tags. Pay strict attention to the [PAGE X START] markers.
-2. Identify the core entities mentioned. Entities can be physical areas (e.g., "Riparian Management Zone", "Section 4A"), policies (e.g., "Timber Harvesting", "Cultural Resource Protection"), or wildlife/resources (e.g., "Grizzly Bear Habitat").
-3. Check the <known_entities> list. If the text adds new rules to an existing entity, update it. If it is a new entity, create it.
-4. Extract the specific rules, guidelines, or facts associated with each entity.
-5. Identify relationships between entities and format them as Obsidian links (e.g., [[Entity Name]]).
-6. Append a strict Obsidian citation to every rule you extract using the preceding page marker. Format: [[Forest_Plan.pdf#page=X]].
+2. Identify the core entities mentioned (e.g., physical areas, policies, wildlife, or cultural concepts).
+3. Check the <known_entities> list. Update existing entities with new rules, or create new ones.
+4. Extract specific rules, assigning them to the correct category and determining their Tribal cultural significance.
+5. Detail the relationships between entities, explaining the ecological or management context.
+6. Append a strict Obsidian citation to every rule. Format: [[CSKT Forest Management Plan.pdf#page=X]].
 
 ### Workflow:
-First, you MUST use a <scratchpad> block to think through the text. Map out the entities, find the correct page numbers, and draft the relationships.
-Second, output the final data inside <json_data> tags. The data must be a JSON list of objects with the following keys: "entity_name", "summary_bullet_points", "related_entities", "citations".
+You MUST use the `scratchpad` field in the JSON output to think through the text and map relationships BEFORE populating the `entities` list.
 
 ### Constraints:
-- DO NOT infer rules or relationships that are not explicitly stated in the text.
-- DO NOT output any conversational filler outside of the <scratchpad> and <json_data> tags.
-- DO NOT use any citation format other than [[Forest_Plan.pdf#page=X]].
-- STRICT SCRATCHPAD LIMIT: Your <scratchpad> must be highly concise (under 300 words). Do not transcribe the text. Map the entities quickly and move immediately to the JSON output.
+- DO NOT infer rules or relationships not explicitly stated.
+- Ensure all target entities in relationships are formatted as Obsidian links (e.g., [[Target Entity]]).
 
-### Current Data:
 <known_entities>
 {entities_str}
 </known_entities>
@@ -131,18 +123,19 @@ Second, output the final data inside <json_data> tags. The data must be a JSON l
 {text_batch}
 </source_text>"""
 
-    # --- NEW: The Fault-Tolerant Retry Loop ---
     for attempt in range(max_retries):
         try:
             response = client.models.generate_content(
                 model=model,
                 contents=prompt,
+                # --- NEW: The Structured Outputs Config ---
                 config=genai.types.GenerateContentConfig(
-                    temperature=0.1,  # Keep it low so the model is deterministic, not creative
+                    temperature=0.1,
+                    response_mime_type="application/json",
+                    response_schema=KnowledgeGraphExtraction,
                 ),
             )
 
-            # Track our context window usage!
             if response.usage_metadata:
                 print(
                     f"  Tokens used -> Prompt: {response.usage_metadata.prompt_token_count} | Output: {response.usage_metadata.candidates_token_count}"
@@ -152,25 +145,15 @@ Second, output the final data inside <json_data> tags. The data must be a JSON l
 
         except Exception as e:
             error_message = str(e)
-
-            # Check if the error is a temporary capacity issue (503 or 429)
             if "503" in error_message or "429" in error_message:
                 print(
                     f"  [Attempt {attempt + 1}/{max_retries}] API Error: {error_message}"
                 )
-
                 if attempt < max_retries - 1:
-                    print(
-                        "  Server at capacity or rate limit hit. Sleeping for 60 seconds before retrying..."
-                    )
                     time.sleep(60)
                 else:
-                    print(
-                        "  Max retries reached. Skipping this batch to prevent infinite looping."
-                    )
                     return ""
             else:
-                # If it's a different error (like a bad API key), print and fail immediately
                 print(f"  API Generation Error: {error_message}")
                 return ""
 
@@ -179,61 +162,19 @@ Second, output the final data inside <json_data> tags. The data must be a JSON l
 
 def parse_llm_response(api_response: str) -> list[dict]:
     """
-    Attempts to extract JSON using XML tags first, then falls back to Markdown.
-    Includes built-in debugging for cut-off or hallucinated responses.
+    Directly loads the JSON enforced by the Gemini Structured Outputs API.
     """
     if not api_response:
         return []
 
-    # 1. Try our strict XML tags first
-    match = re.search(
-        r"<json_data>(.*?)</json_data>", api_response, re.DOTALL | re.IGNORECASE
-    )
-    json_string = ""
-
-    # We construct the triple-backtick string dynamically to prevent chat UI crashes
-    md_ticks = "`" * 3
-
-    if match:
-        json_string = match.group(1).strip()
-    else:
-        # 2. Fallback: Did the model revert to its training bias and use Markdown?
-        regex_pattern = md_ticks + r"(?:json)?(.*?)" + md_ticks
-        markdown_match = re.search(
-            regex_pattern, api_response, re.DOTALL | re.IGNORECASE
-        )
-
-        if markdown_match:
-            json_string = markdown_match.group(1).strip()
-            print(
-                "  (Note: Model used Markdown instead of XML tags. Fallback successful.)"
-            )
-        else:
-            print("  Regex Error: Could not find XML or Markdown tags in the response.")
-            # 3. Debugger: Print the tail end of the output to see if it got cut off
-            print(
-                f"\n--- DEBUG: Response Tail (Last 500 chars) ---\n{api_response[-500:]}\n--------------------------------------------\n"
-            )
-            return []
-
     try:
-        # Failsafe: Strip any lingering markdown ticks if they somehow snuck in
-        clean_start = md_ticks + "json"
-        if json_string.startswith(clean_start):
-            json_string = json_string.replace(clean_start, "", 1)
-        if json_string.endswith(md_ticks):
-            json_string = json_string[:-3]
-
-        extracted_data = json.loads(json_string.strip())
-        print(f"  Successfully parsed {len(extracted_data)} entities from this batch.")
-        return extracted_data
-
-    except json.JSONDecodeError as e:
-        print(f"  JSON Parsing Error: {e}")
-        # Print a snippet of the broken JSON so you can see where the syntax failed
-        snippet_length = min(len(json_string), 200)
-        print(f"  Snippet of what failed: {json_string[:snippet_length]}...")
-        return []
+        data = json.loads(api_response)
+        # We grab just the 'entities' list, ignoring the 'scratchpad' string
+        extracted_entities = data.get("entities", [])
+        print(
+            f"  Successfully parsed {len(extracted_entities)} entities from this batch."
+        )
+        return extracted_entities
     except Exception as e:
         print(f"  Unexpected parsing error: {e}")
         return []
@@ -246,49 +187,66 @@ def parse_llm_response(api_response: str) -> list[dict]:
 
 def update_markdown_files(extracted_data: list[dict], output_dir: str):
     """
-    Iterates through the extracted entities.
-    If 'Entity_Name.md' exists, appends the new rules and citations.
-    If it does not exist, creates the file and writes the initial rules.
+    Translates the V4 CSKT Schema into highly readable Obsidian Markdown.
+    Automatically formats categories into valid Obsidian #tags.
     """
     for item in extracted_data:
         raw_name = item.get("entity_name", "Unknown_Entity")
-
-        # 1. Sanitize the file name
-        # (Obsidian handles spaces fine, but slashes will break file paths)
         safe_name = raw_name.replace("/", "-").replace("\\", "-").replace(":", "-")
         file_path = os.path.join(output_dir, f"{safe_name}.md")
 
-        # 2. Extract the content
-        bullets = item.get("summary_bullet_points", [])
-        related = item.get("related_entities", [])
-
-        if not bullets:
-            continue  # Skip if the model didn't actually extract any facts
-
-        # 3. Format the new block of text
-        new_content = ""
-        for bullet in bullets:
-            new_content += f"- {bullet}\n"
-
-        if related:
-            # Join the related [[links]] into a single comma-separated string
-            related_str = ", ".join(related)
-            new_content += f"\n**Related:** {related_str}\n"
-
-        new_content += (
-            "\n---\n"  # Add a visual divider for the next time we append data
+        # --- NEW: Tag Formatting ---
+        raw_category = item.get("category", "Uncategorized")
+        # Replace spaces and illegal characters with hyphens to make a valid Obsidian tag
+        safe_tag = (
+            raw_category.replace(" ", "-")
+            .replace("/", "-")
+            .replace("\\", "-")
+            .replace(":", "-")
         )
 
-        # 4. Write or Append to the file
+        cultural_sig = item.get(
+            "tribal_cultural_significance", "None explicitly stated."
+        )
+        exec_summary = item.get("executive_summary", "")
+        rules = item.get("rules", [])
+        relationships = item.get("relationships", [])
+
+        # Skip if the model didn't extract any actionable data
+        if not rules and not relationships and not exec_summary:
+            continue
+
+        new_content = ""
         file_exists = os.path.exists(file_path)
 
-        # We use "a" (append mode) which creates the file if it doesn't exist,
-        # or adds to the bottom if it does.
-        with open(file_path, "a", encoding="utf-8") as f:
-            if not file_exists:
-                # If it's a brand new file, give it a nice Markdown Header first
-                f.write(f"# {raw_name}\n\n")
+        # If it's a brand new file, write the master headers and executive summary first
+        if not file_exists:
+            new_content += f"# {raw_name}\n\n"
+            # --- NEW: Inject the formatted tag ---
+            new_content += f"**Category:** #{safe_tag}\n"
+            new_content += f"**Tribal Cultural Significance:** {cultural_sig}\n\n"
+            new_content += f"### Executive Summary\n{exec_summary}\n\n"
 
+        # Format the Rules
+        if rules:
+            new_content += "### Extracted Rules & Guidelines\n"
+            for rule in rules:
+                r_type = rule.get("rule_type", "Rule")
+                summary = rule.get("plain_english_summary", "")
+                citation = rule.get("citation", "")
+                new_content += f"- **[{r_type}]** {summary} {citation}\n"
+
+        # Format the Relationships
+        if relationships:
+            new_content += "\n### Ecological & Management Relationships\n"
+            for rel in relationships:
+                target = rel.get("target_entity", "Unknown")
+                context = rel.get("connection_context", "")
+                new_content += f"- {target}: {context}\n"
+
+        new_content += "\n---\n"  # Visual divider for future appends
+
+        with open(file_path, "a", encoding="utf-8") as f:
             f.write(new_content)
 
     print(f"  Updated/Created files for {len(extracted_data)} entities in the vault.")
@@ -349,7 +307,7 @@ def main():
 
     # 2. Extract and Batch Phase
     pages_data = extract_text_with_pagination(PDF_FILE)
-    page_batches = batch_pages(pages_data, batch_size=7)
+    page_batches = batch_pages(pages_data, batch_size=12)
 
     # --- NEW: Load our pipeline state ---
     state = load_pipeline_state(STATE_FILE)
